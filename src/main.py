@@ -142,6 +142,29 @@ def read_runtime_info():
         "num_ingest_requests_success": state["num_ingest_requests_success"],
     }
 
+def prepare_branch(repo, default_branch_name, branch_name):
+    """
+    Create `branch_name` at the default branch tip. An existing branch is kept only while an open PR uses it.
+    """
+    default_sha = repo.get_branch(default_branch_name).commit.sha
+    logger.info(f"Creating branch {branch_name} from {default_sha}")
+    try:
+        repo.create_git_ref(f"refs/heads/{branch_name}", default_sha)
+        return
+    except GithubException as e:
+        # 422 is "Reference already exists"
+        if e.status != 422:
+            raise e
+
+    pr_head = f"{repo.organization.login}:{branch_name}"
+    ref = repo.get_git_ref(f"heads/{branch_name}")
+    for pr in repo.get_pulls(head=pr_head, base=default_branch_name):
+        logger.info(f"Keeping branch {branch_name} at {ref.object.sha} instead of {default_sha} because open PR #{pr.number} uses it")
+        return
+
+    logger.info(f"Branch {branch_name} has no open PR; resetting it from {ref.object.sha} to {default_sha}")
+    ref.edit(sha=default_sha, force=True)
+
 @app.post("/ingest")
 def ingest(payload: IngestPayload):
     """
@@ -168,14 +191,7 @@ def ingest(payload: IngestPayload):
     
     # Create branch
     branch_name = f"{branch_prefix}{payload.branch_suffix}"
-    logger.info(f"Creating branch {branch_name} from {default_branch.commit.sha}")
-    try:
-        branch = repo.create_git_ref(f"refs/heads/{branch_name}", default_branch.commit.sha)
-    except GithubException as e:
-        # 422 is "Reference already exists"
-        if e.status != 422:
-            raise e
-        logger.info(f"Branch {branch_name} already exists")
+    prepare_branch(repo, default_branch.name, branch_name)
 
     # Create/update files
     for file in payload.files:
